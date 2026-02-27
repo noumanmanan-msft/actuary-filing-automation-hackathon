@@ -1,0 +1,144 @@
+name: CI/CD – Build & Deploy to Azure Container Apps
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  RESOURCE_GROUP: rg-actuary-filing
+  ACR_NAME: ""           # Set after infra deploy
+  IMAGE_NAME: actuary-filing-app
+  LOCATION: eastus2
+
+permissions:
+  id-token: write        # OIDC login to Azure
+  contents: read
+
+jobs:
+  # ────────────────────────────────────────────────────────
+  # 1. Lint & Test
+  # ────────────────────────────────────────────────────────
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Syntax check
+        run: python -m py_compile app.py config.py foundry_service.py data_tools.py tool_definitions.py
+
+      - name: Health endpoint smoke test
+        run: |
+          export FLASK_SECRET_KEY=test
+          export AZURE_OPENAI_ENDPOINT=https://placeholder.openai.azure.com/
+          export AZURE_OPENAI_API_KEY=placeholder
+          python -c "
+          from app import app
+          client = app.test_client()
+          r = client.get('/health')
+          assert r.status_code == 200, f'Health check failed: {r.status_code}'
+          print('Health check: PASSED')
+          r = client.get('/ready')
+          # Ready should return 200 since we set the env vars
+          print(f'Ready check: {r.status_code}')
+          "
+
+  # ────────────────────────────────────────────────────────
+  # 2. Build & Push Container Image
+  # ────────────────────────────────────────────────────────
+  build:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tags }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Get ACR login server
+        id: acr
+        run: |
+          ACR_SERVER=$(az acr list -g ${{ env.RESOURCE_GROUP }} --query "[0].loginServer" -o tsv)
+          echo "server=$ACR_SERVER" >> $GITHUB_OUTPUT
+
+      - name: ACR Login
+        run: az acr login --name $(echo ${{ steps.acr.outputs.server }} | cut -d. -f1)
+
+      - name: Docker meta
+        id: meta
+        run: |
+          TAG="${{ steps.acr.outputs.server }}/${{ env.IMAGE_NAME }}:${{ github.sha }}"
+          echo "tags=$TAG" >> $GITHUB_OUTPUT
+
+      - name: Build & Push
+        run: |
+          docker build -t ${{ steps.meta.outputs.tags }} .
+          docker push ${{ steps.meta.outputs.tags }}
+
+  # ────────────────────────────────────────────────────────
+  # 3. Deploy to Azure Container Apps
+  # ────────────────────────────────────────────────────────
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy Bicep
+        run: |
+          az deployment group create \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --template-file infra/main.bicep \
+            --parameters \
+              appName=actuary-filing \
+              containerImage=${{ needs.build.outputs.image_tag }} \
+              azureOpenAiEndpoint=${{ secrets.AZURE_OPENAI_ENDPOINT }} \
+              azureOpenAiApiKey=${{ secrets.AZURE_OPENAI_API_KEY }} \
+              tomorrowIoApiKey=${{ secrets.TOMORROW_IO_API_KEY }} \
+              flaskSecretKey=${{ secrets.FLASK_SECRET_KEY }}
+
+      - name: Get App URL
+        run: |
+          URL=$(az deployment group show \
+            -g ${{ env.RESOURCE_GROUP }} \
+            -n main \
+            --query "properties.outputs.appUrl.value" -o tsv)
+          echo "🚀 Deployed to: $URL"
+          echo "## 🚀 Deployed" >> $GITHUB_STEP_SUMMARY
+          echo "**URL:** $URL" >> $GITHUB_STEP_SUMMARY
+
+      - name: Smoke Test
+        run: |
+          URL=$(az deployment group show \
+            -g ${{ env.RESOURCE_GROUP }} \
+            -n main \
+            --query "properties.outputs.appUrl.value" -o tsv)
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL/health")
+          if [ "$STATUS" != "200" ]; then
+            echo "❌ Health check failed: $STATUS"
+            exit 1
+          fi
+          echo "✅ Health check passed"

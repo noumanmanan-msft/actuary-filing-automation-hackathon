@@ -7,7 +7,10 @@ load_dotenv()
 class Config:
     """Application configuration loaded from environment variables."""
 
+    # Flask
     SECRET_KEY = os.getenv("FLASK_SECRET_KEY", "dev-secret-key")
+    ENV = os.getenv("FLASK_ENV", "production")
+    DEBUG = ENV == "development"
 
     # Azure OpenAI settings
     AZURE_OPENAI_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT", "")
@@ -17,3 +20,11 @@ class Config:
 
     # Tomorrow.io (free tier: 500 calls/day)
     TOMORROW_IO_API_KEY = os.getenv("TOMORROW_IO_API_KEY", "")
+
+    # Rate limiting
+    RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "20"))
+
+    # Application Insights (optional — set connection string in Azure)
+    APPLICATIONINSIGHTS_CONNECTION_STRING = os.getenv(
+        "APPLICATIONINSIGHTS_CONNECTION_STRING", ""
+    )

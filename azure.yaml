@@ -1,0 +1,10 @@
+name: actuary-filing-automation
+metadata:
+  template: actuary-filing-automation@0.0.1
+services:
+  web:
+    project: .
+    host: containerapp
+    language: python
+    docker:
+      path: Dockerfile

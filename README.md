@@ -1,72 +1,172 @@
-# Actuary Filing Automation Lab
+# Actuary Filing Automation
 
-A Python web application that provides an AI-powered assistant for actuary filing automation, powered by **Azure AI Foundry** (OpenAI).
+**AI-powered catastrophe risk intelligence for insurance professionals.**
 
-## Features
+A production-ready Python web app that combines Azure OpenAI (GPT-5.2) with real-time data from government and commercial APIs to produce structured actuarial risk reports.
 
-- Chat-based UI for asking actuary filing questions
-- Azure AI Foundry / OpenAI backend for intelligent responses
-- Conversation history maintained per session
-- Container-ready with Dockerfile for Azure Container Apps
+---
 
-## Quick Start
+## Architecture
 
-### 1. Set up the environment
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                        Azure Cloud                               │
+│                                                                  │
+│  ┌──────────────┐    ┌──────────────────────────────────────┐   │
+│  │  Azure       │    │  Azure Container Apps                 │   │
+│  │  Container   │───▶│  ┌────────────────────────────────┐  │   │
+│  │  Registry    │    │  │  Flask + Gunicorn               │  │   │
+│  └──────────────┘    │  │  ┌───────────┐  ┌───────────┐  │  │   │
+│                      │  │  │ Chat UI   │  │ Tool Loop │  │  │   │
+│  ┌──────────────┐    │  │  │ (Markdown)│  │ (5 rounds)│  │  │   │
+│  │  Azure       │    │  │  └───────────┘  └─────┬─────┘  │  │   │
+│  │  Key Vault   │───▶│  │                       │        │  │   │
+│  │  (Secrets)   │    │  └───────────────────────┼────────┘  │   │
+│  └──────────────┘    │                          │           │   │
+│                      │  Auto-scale: 1-5 replicas            │   │
+│  ┌──────────────┐    │  Health: /health, /ready             │   │
+│  │  Application │    └──────────┬───────────────────────────┘   │
+│  │  Insights    │◀──────────────┘                               │
+│  │  + Log       │                                               │
+│  │  Analytics   │        ┌──────────────────┐                   │
+│  └──────────────┘        │  Azure OpenAI    │                   │
+│                          │  (GPT-5.2-chat)  │                   │
+│                          │  Function Calling│                   │
+│                          └────────┬─────────┘                   │
+└───────────────────────────────────┼──────────────────────────────┘
+                                    │
+                    ┌───────────────┼───────────────┐
+                    ▼               ▼               ▼
+            ┌─────────────┐ ┌─────────────┐ ┌─────────────┐
+            │ NWS / NOAA  │ │ FEMA        │ │ Tomorrow.io │
+            │ Alerts      │ │ Disasters   │ │ Fire Index  │
+            │ Forecasts   │ │ Funding     │ │ Weather     │
+            └─────────────┘ └─────────────┘ └─────────────┘
+                    │               │               │
+                    ▼               ▼               ▼
+            ┌─────────────┐ ┌─────────────┐ ┌─────────────┐
+            │ USGS        │ │ Census      │ │ NASA FIRMS  │
+            │ Earthquakes │ │ Demographics│ │ Fire Data   │
+            └─────────────┘ └─────────────┘ └─────────────┘
+                    (via generic fetch_api tool)
+```
+
+## Azure Services Required
+
+| Service | Purpose | SKU |
+|---------|---------|-----|
+| **Azure Container Apps** | Hosts the web app with auto-scaling (1-5 replicas) | Consumption |
+| **Azure Container Registry** | Stores Docker images | Basic |
+| **Azure OpenAI** | GPT-5.2-chat with function calling | Standard |
+| **Azure Key Vault** | Stores API keys & secrets securely | Standard |
+| **Azure Log Analytics** | Centralized log collection | Pay-per-GB |
+| **Application Insights** | APM, distributed tracing, metrics | Workspace-based |
+
+### Resilience Features
+
+- **Auto-scaling**: 1–5 replicas based on HTTP concurrency (20 concurrent requests/replica)
+- **Health probes**: `/health` (liveness) + `/ready` (readiness) with automatic restart on failure
+- **Rate limiting**: Per-IP, per-minute (configurable, default 20 req/min)
+- **Security headers**: HSTS, X-Frame-Options, CSP, XSS protection
+- **Non-root container**: Runs as `appuser` inside the container
+- **Secrets in Key Vault**: No secrets in code or environment variables at rest
+- **Graceful degradation**: Tool failures return structured errors, don't crash the app
+- **Structured logging**: JSON-compatible logs piped to Log Analytics
+
+---
+
+## Quick Start (Local)
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
+# Clone
+git clone https://github.com/noumanmanan-msft/actuary-filing-automation-hackathon.git
+cd actuary-filing-automation-hackathon
+
+# Setup
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-```
 
-### 2. Configure Azure AI Foundry
-
-Copy the example env file and fill in your Azure OpenAI credentials:
-
-```bash
+# Configure
 cp .env.example .env
-```
+# Edit .env with your Azure OpenAI and Tomorrow.io keys
 
-Edit `.env` with your values:
-
-| Variable | Description |
-|---|---|
-| `AZURE_OPENAI_ENDPOINT` | Your Azure OpenAI resource endpoint |
-| `AZURE_OPENAI_API_KEY` | API key (or leave blank to use DefaultAzureCredential) |
-| `AZURE_OPENAI_DEPLOYMENT` | Model deployment name (e.g. `gpt-4o`) |
-| `AZURE_OPENAI_API_VERSION` | API version (default: `2024-12-01-preview`) |
-
-### 3. Run locally
-
-```bash
+# Run
 python app.py
+# Open http://localhost:5000
 ```
 
-Open http://localhost:8000 in your browser.
+## Deploy to Azure
 
-### 4. Run with Docker
+### Prerequisites
+- Azure CLI + Bicep CLI
+- A resource group: `az group create -n rg-actuary-filing -l eastus2`
 
+### Manual Deploy
 ```bash
-docker build -t actuary-filing-app .
-docker run -p 8000:8000 --env-file .env actuary-filing-app
+# Build & push image
+az acr build --registry <your-acr> --image actuary-filing-app:latest .
+
+# Deploy infrastructure + app
+az deployment group create \
+  -g rg-actuary-filing \
+  --template-file infra/main.bicep \
+  --parameters \
+    containerImage=<your-acr>.azurecr.io/actuary-filing-app:latest \
+    azureOpenAiEndpoint=<endpoint> \
+    azureOpenAiApiKey=<key> \
+    tomorrowIoApiKey=<key>
 ```
+
+### CI/CD (GitHub Actions)
+The repo includes `.github/workflows/deploy.yml` that:
+1. **Tests** — syntax check + health endpoint smoke test
+2. **Builds** — Docker image → Azure Container Registry
+3. **Deploys** — Bicep infra + container update with post-deploy smoke test
+
+Required GitHub Secrets:
+| Secret | Description |
+|--------|-------------|
+| `AZURE_CLIENT_ID` | Service principal app ID (OIDC) |
+| `AZURE_TENANT_ID` | AAD tenant ID |
+| `AZURE_SUBSCRIPTION_ID` | Azure subscription ID |
+| `AZURE_OPENAI_ENDPOINT` | OpenAI endpoint URL |
+| `AZURE_OPENAI_API_KEY` | OpenAI API key |
+| `TOMORROW_IO_API_KEY` | Tomorrow.io key |
+| `FLASK_SECRET_KEY` | Flask session secret |
+
+---
+
+## Data Tools (7 total)
+
+| Tool | Source | Auth |
+|------|--------|------|
+| `get_nws_active_alerts` | NWS (api.weather.gov) | None |
+| `get_nws_forecast` | NWS (api.weather.gov) | None |
+| `get_fema_disaster_declarations` | FEMA Open API | None |
+| `get_fema_public_assistance` | FEMA Open API | None |
+| `get_noaa_storm_events` | NOAA NCDC | None |
+| `get_tomorrow_io_weather` | Tomorrow.io | API Key |
+| `fetch_api` | Any allow-listed domain | Varies |
+
+---
 
 ## Project Structure
 
 ```
-├── app.py                  # Flask web application
-├── config.py               # Configuration from environment variables
-├── foundry_service.py      # Azure AI Foundry / OpenAI chat service
+├── app.py                 # Flask app (production-hardened)
+├── config.py              # Environment-based configuration
+├── foundry_service.py     # Azure OpenAI chat + tool loop
+├── data_tools.py          # Real-time API client functions
+├── tool_definitions.py    # OpenAI function-calling schemas
+├── gunicorn.conf.py       # Production WSGI config
+├── Dockerfile             # Production container (non-root)
+├── azure.yaml             # Azure Developer CLI config
 ├── templates/
-│   └── index.html          # Chat UI
-├── requirements.txt        # Python dependencies
-├── Dockerfile              # Container image definition
-├── .env.example            # Environment variable template
-└── README.md
+│   └── index.html         # Chat UI with markdown rendering
+├── infra/
+│   ├── main.bicep         # Azure infrastructure (IaC)
+│   └── main.bicepparam    # Parameter defaults
+└── .github/
+    └── workflows/
+        └── deploy.yml     # CI/CD pipeline
 ```
-
-## Next Steps
-
-- Connect to a real Azure AI Foundry deployment
-- Add document upload for filing analysis
-- Containerize and deploy to Azure Container Apps
