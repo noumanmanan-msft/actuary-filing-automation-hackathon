@@ -9,7 +9,6 @@ on:
 
 env:
   RESOURCE_GROUP: rg-actuary-filing
-  ACR_NAME: ""           # Set after infra deploy
   IMAGE_NAME: actuary-filing-app
   LOCATION: eastus2
 
@@ -48,19 +47,18 @@ jobs:
           assert r.status_code == 200, f'Health check failed: {r.status_code}'
           print('Health check: PASSED')
           r = client.get('/ready')
-          # Ready should return 200 since we set the env vars
           print(f'Ready check: {r.status_code}')
           "
 
   # ────────────────────────────────────────────────────────
-  # 2. Build & Push Container Image
+  # 2. Provision Infrastructure (ACR, Container Apps Env, etc.)
   # ────────────────────────────────────────────────────────
-  build:
+  infra:
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
-      image_tag: ${{ steps.meta.outputs.tags }}
+      acr_server: ${{ steps.deploy.outputs.acrLoginServer }}
     steps:
       - uses: actions/checkout@v4
 
@@ -71,31 +69,28 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Get ACR login server
-        id: acr
+      - name: Deploy Infrastructure
+        id: deploy
         run: |
-          ACR_SERVER=$(az acr list -g ${{ env.RESOURCE_GROUP }} --query "[0].loginServer" -o tsv)
-          echo "server=$ACR_SERVER" >> $GITHUB_OUTPUT
-
-      - name: ACR Login
-        run: az acr login --name $(echo ${{ steps.acr.outputs.server }} | cut -d. -f1)
-
-      - name: Docker meta
-        id: meta
-        run: |
-          TAG="${{ steps.acr.outputs.server }}/${{ env.IMAGE_NAME }}:${{ github.sha }}"
-          echo "tags=$TAG" >> $GITHUB_OUTPUT
-
-      - name: Build & Push
-        run: |
-          docker build -t ${{ steps.meta.outputs.tags }} .
-          docker push ${{ steps.meta.outputs.tags }}
+          RESULT=$(az deployment group create \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --template-file infra/main.bicep \
+            --parameters \
+              appName=actuary-filing \
+              azureOpenAiEndpoint=${{ secrets.AZURE_OPENAI_ENDPOINT }} \
+              azureOpenAiApiKey=${{ secrets.AZURE_OPENAI_API_KEY }} \
+              tomorrowIoApiKey=${{ secrets.TOMORROW_IO_API_KEY }} \
+              flaskSecretKey=${{ secrets.FLASK_SECRET_KEY }} \
+            --query "properties.outputs" -o json)
+          ACR_SERVER=$(echo "$RESULT" | jq -r '.acrLoginServer.value')
+          echo "acrLoginServer=$ACR_SERVER" >> $GITHUB_OUTPUT
+          echo "Infrastructure deployed. ACR: $ACR_SERVER"
 
   # ────────────────────────────────────────────────────────
-  # 3. Deploy to Azure Container Apps
+  # 3. Build, Push & Deploy Container
   # ────────────────────────────────────────────────────────
-  deploy:
-    needs: build
+  build-and-deploy:
+    needs: infra
     runs-on: ubuntu-latest
     environment: production
     steps:
@@ -108,36 +103,48 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Deploy Bicep
+      - name: ACR Login
+        run: |
+          ACR_NAME=$(echo "${{ needs.infra.outputs.acr_server }}" | cut -d. -f1)
+          az acr login --name "$ACR_NAME"
+
+      - name: Build & Push Image
+        id: image
+        run: |
+          TAG="${{ needs.infra.outputs.acr_server }}/${{ env.IMAGE_NAME }}:${{ github.sha }}"
+          docker build -t "$TAG" .
+          docker push "$TAG"
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+
+      - name: Update Container App
         run: |
           az deployment group create \
             --resource-group ${{ env.RESOURCE_GROUP }} \
             --template-file infra/main.bicep \
             --parameters \
               appName=actuary-filing \
-              containerImage=${{ needs.build.outputs.image_tag }} \
+              containerImage=${{ steps.image.outputs.tag }} \
               azureOpenAiEndpoint=${{ secrets.AZURE_OPENAI_ENDPOINT }} \
               azureOpenAiApiKey=${{ secrets.AZURE_OPENAI_API_KEY }} \
               tomorrowIoApiKey=${{ secrets.TOMORROW_IO_API_KEY }} \
               flaskSecretKey=${{ secrets.FLASK_SECRET_KEY }}
 
       - name: Get App URL
+        id: url
         run: |
           URL=$(az deployment group show \
             -g ${{ env.RESOURCE_GROUP }} \
             -n main \
             --query "properties.outputs.appUrl.value" -o tsv)
+          echo "app_url=$URL" >> $GITHUB_OUTPUT
           echo "🚀 Deployed to: $URL"
           echo "## 🚀 Deployed" >> $GITHUB_STEP_SUMMARY
           echo "**URL:** $URL" >> $GITHUB_STEP_SUMMARY
 
       - name: Smoke Test
         run: |
-          URL=$(az deployment group show \
-            -g ${{ env.RESOURCE_GROUP }} \
-            -n main \
-            --query "properties.outputs.appUrl.value" -o tsv)
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL/health")
+          sleep 30  # Wait for container to start
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${{ steps.url.outputs.app_url }}/health")
           if [ "$STATUS" != "200" ]; then
             echo "❌ Health check failed: $STATUS"
             exit 1
