@@ -187,4 +187,98 @@ TOOLS: list[dict] = [
             },
         },
     },
+
+    # ── Tomorrow.io Weather ──────────────────────────────────────────
+    {
+        "type": "function",
+        "function": {
+            "name": "get_tomorrow_io_weather",
+            "description": (
+                "Fetch detailed weather data from Tomorrow.io including fire "
+                "weather index, wind, humidity, temperature, precipitation, UV, "
+                "and more. Use this when the user asks about fire weather, "
+                "wildfire conditions, detailed forecasts, or mentions "
+                "Tomorrow.io specifically. Great for catastrophe event "
+                "monitoring and exposure assessment."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "latitude": {
+                        "type": "number",
+                        "description": "Latitude, e.g. 39.7392 for Denver.",
+                    },
+                    "longitude": {
+                        "type": "number",
+                        "description": "Longitude, e.g. -104.9903 for Denver.",
+                    },
+                    "location_name": {
+                        "type": "string",
+                        "description": "Human-readable location name, e.g. 'Denver, CO'.",
+                    },
+                    "timesteps": {
+                        "type": "string",
+                        "enum": ["current", "1h", "1d"],
+                        "description": "Time granularity: 'current', '1h' (hourly), '1d' (daily).",
+                    },
+                    "units": {
+                        "type": "string",
+                        "enum": ["imperial", "metric"],
+                        "description": "Unit system (default imperial).",
+                    },
+                },
+                "required": ["latitude", "longitude"],
+            },
+        },
+    },
+
+    # ── Generic API Fetch ────────────────────────────────────────────
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_api",
+            "description": (
+                "Generic HTTP fetch tool for any public REST API. Use this "
+                "when the user asks you to pull data from a specific API or "
+                "data source that doesn't have a dedicated tool, such as "
+                "USGS earthquake data, Census data, NASA FIRMS fire data, "
+                "Open-Meteo, CDC data, World Bank data, or any other public "
+                "government or research API. Construct the full URL and "
+                "parameters based on your knowledge of the API. "
+                "IMPORTANT: Only domains in the allow-list will work. "
+                "Allowed domains include: api.weather.gov, www.fema.gov, "
+                "api.census.gov, waterservices.usgs.gov, earthquake.usgs.gov, "
+                "spc.noaa.gov, firms.modaps.eosdis.nasa.gov, api.tomorrow.io, "
+                "api.open-meteo.com, api.worldbank.org, data.cdc.gov, "
+                "services.arcgis.com, data.nasa.gov, api.nasa.gov."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "Full API URL including path.",
+                    },
+                    "method": {
+                        "type": "string",
+                        "enum": ["GET", "POST"],
+                        "description": "HTTP method (default GET).",
+                    },
+                    "headers": {
+                        "type": "object",
+                        "description": "Optional extra HTTP headers.",
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": "URL query parameters as key-value pairs.",
+                    },
+                    "body": {
+                        "type": "object",
+                        "description": "JSON body for POST requests.",
+                    },
+                },
+                "required": ["url"],
+            },
+        },
+    },
 ]

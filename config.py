@@ -14,3 +14,6 @@ class Config:
     AZURE_OPENAI_API_KEY = os.getenv("AZURE_OPENAI_API_KEY", "")
     AZURE_OPENAI_MODEL = os.getenv("AZURE_OPENAI_MODEL", "gpt-5.2-chat")
     AZURE_OPENAI_API_VERSION = os.getenv("AZURE_OPENAI_API_VERSION", "2025-04-01-preview")
+
+    # Tomorrow.io (free tier: 500 calls/day)
+    TOMORROW_IO_API_KEY = os.getenv("TOMORROW_IO_API_KEY", "")

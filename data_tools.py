@@ -1,20 +1,29 @@
 """
 Actuary Filing Automation – Real-Time Data Tools
 
-Functions that fetch live data from public government APIs.
+Functions that fetch live data from public and commercial APIs.
 These are invoked by the OpenAI function-calling (tools) loop
 when the model decides it needs real-time information.
 
-All APIs used are FREE and require NO API keys:
+Free APIs (no key):
   - NWS / NOAA  →  https://api.weather.gov
   - FEMA         →  https://www.fema.gov/api/open
+
+Keyed APIs:
+  - Tomorrow.io  →  https://api.tomorrow.io  (TOMORROW_IO_API_KEY)
+
+Generic:
+  - fetch_api    →  model-constructed REST calls to any public API
 """
 
 import json
 import logging
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 import requests
+
+from config import Config
 
 logger = logging.getLogger(__name__)
 
@@ -324,6 +333,175 @@ def get_noaa_storm_events(
     })
 
 
+# ── Tomorrow.io Weather API ──────────────────────────────────────────────────
+
+def get_tomorrow_io_weather(
+    latitude: float,
+    longitude: float,
+    location_name: str | None = None,
+    fields: list[str] | None = None,
+    timesteps: str = "1h",
+    units: str = "imperial",
+) -> str:
+    """
+    Fetch detailed weather data from Tomorrow.io (fire weather, wind,
+    humidity, temperature, precipitation, UV, etc.).
+
+    Parameters
+    ----------
+    latitude : float       – e.g. 39.7392 (Denver)
+    longitude : float      – e.g. -104.9903
+    location_name : str    – Friendly name for context (e.g. "Denver, CO")
+    fields : list[str]     – Specific data fields to request.
+    timesteps : str        – "1h" (hourly), "1d" (daily), "current".
+    units : str            – "imperial" or "metric".
+    """
+    api_key = Config.TOMORROW_IO_API_KEY
+    if not api_key:
+        return json.dumps({"error": "TOMORROW_IO_API_KEY not configured."})
+
+    default_fields = [
+        "temperature", "temperatureApparent", "humidity",
+        "windSpeed", "windGust", "windDirection",
+        "precipitationProbability", "precipitationType",
+        "weatherCode", "uvIndex",
+        "fireIndex", "grasslandFireDangerIndex",
+        "visibility", "cloudCover",
+    ]
+
+    url = "https://api.tomorrow.io/v4/weather/forecast"
+    params = {
+        "location": f"{latitude},{longitude}",
+        "apikey": api_key,
+        "timesteps": timesteps,
+        "units": units,
+    }
+    headers = {"Accept": "application/json"}
+
+    try:
+        resp = _SESSION.get(url, params=params, headers=headers, timeout=_TIMEOUT)
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as e:
+        logger.error("Tomorrow.io request failed: %s", e)
+        return json.dumps({"error": f"Failed to fetch Tomorrow.io data: {e}"})
+
+    # Extract timelines
+    timelines = data.get("timelines", {})
+    result: dict = {
+        "source": "Tomorrow.io (api.tomorrow.io)",
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        "location": {
+            "name": location_name,
+            "latitude": latitude,
+            "longitude": longitude,
+        },
+    }
+
+    # Return the first N intervals to keep payload manageable
+    for key in ["minutely", "hourly", "daily"]:
+        timeline = timelines.get(key, [])
+        if timeline:
+            result[key] = timeline[:24]  # max 24 intervals
+
+    return json.dumps(result)
+
+
+# ── Generic API Fetch ────────────────────────────────────────────────────────
+
+# Allow-list of safe domains the model can fetch from
+_ALLOWED_DOMAINS = {
+    # Government
+    "api.weather.gov", "www.fema.gov", "fema.gov",
+    "www.ncdc.noaa.gov", "ncdc.noaa.gov",
+    "api.census.gov", "data.census.gov",
+    "waterservices.usgs.gov", "earthquake.usgs.gov",
+    "www.spc.noaa.gov", "spc.noaa.gov",
+    "mesonet.agron.iastate.edu",
+    "firms.modaps.eosdis.nasa.gov",
+    "services.arcgis.com",
+    "data.nasa.gov", "api.nasa.gov",
+    # Commercial weather (keyed via query param)
+    "api.tomorrow.io",
+    "api.openweathermap.org",
+    "api.open-meteo.com",
+    # Insurance / risk data
+    "api.worldbank.org",
+    "data.cdc.gov",
+}
+
+
+def fetch_api(
+    url: str,
+    method: str = "GET",
+    headers: dict | None = None,
+    params: dict | None = None,
+    body: dict | None = None,
+) -> str:
+    """
+    Generic HTTP fetch for any public REST API. The model constructs
+    the URL and parameters; this function executes the call.
+
+    Restricted to an allow-list of safe domains.
+
+    Parameters
+    ----------
+    url : str              – Full API URL.
+    method : str           – HTTP method (GET or POST).
+    headers : dict, opt    – Extra HTTP headers.
+    params : dict, opt     – URL query parameters.
+    body : dict, opt       – JSON body (for POST).
+    """
+    # Security: validate domain against allow-list
+    parsed = urlparse(url)
+    domain = parsed.hostname or ""
+    if domain not in _ALLOWED_DOMAINS:
+        return json.dumps({
+            "error": f"Domain '{domain}' is not in the allowed list. "
+            f"Allowed: {sorted(_ALLOWED_DOMAINS)}"
+        })
+
+    req_headers = {
+        "User-Agent": "ActuaryFilingAutomation/1.0",
+        "Accept": "application/json",
+    }
+    if headers:
+        req_headers.update(headers)
+
+    try:
+        if method.upper() == "POST":
+            resp = _SESSION.post(
+                url, headers=req_headers, params=params,
+                json=body, timeout=_TIMEOUT,
+            )
+        else:
+            resp = _SESSION.get(
+                url, headers=req_headers, params=params, timeout=_TIMEOUT,
+            )
+        resp.raise_for_status()
+
+        # Try JSON, fall back to truncated text
+        try:
+            data = resp.json()
+        except ValueError:
+            data = resp.text[:5000]
+
+    except Exception as e:
+        logger.error("fetch_api request failed: %s", e)
+        return json.dumps({"error": f"API request failed: {e}"})
+
+    # Truncate large responses
+    result_str = json.dumps({
+        "source": url,
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        "data": data,
+    })
+    if len(result_str) > 50_000:
+        result_str = result_str[:50_000] + '..."truncated"}'
+
+    return result_str
+
+
 # ── Dispatcher: map function names → callables ──────────────────────────────
 
 TOOL_FUNCTIONS = {
@@ -332,4 +510,6 @@ TOOL_FUNCTIONS = {
     "get_fema_disaster_declarations": get_fema_disaster_declarations,
     "get_fema_public_assistance": get_fema_public_assistance,
     "get_noaa_storm_events": get_noaa_storm_events,
+    "get_tomorrow_io_weather": get_tomorrow_io_weather,
+    "fetch_api": fetch_api,
 }
