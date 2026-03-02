@@ -24,7 +24,8 @@ class Config:
     # Rate limiting
     RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "20"))
 
-    # Application Insights (optional — set connection string in Azure)
+    # Application Insights — OpenTelemetry export
     APPLICATIONINSIGHTS_CONNECTION_STRING = os.getenv(
-        "APPLICATIONINSIGHTS_CONNECTION_STRING", ""
+        "APPLICATIONINSIGHTS_CONNECTION_STRING",
+        "InstrumentationKey=ba9df487-21af-4d0d-8086-3a2e16bbb98b",
     )

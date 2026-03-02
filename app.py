@@ -9,6 +9,7 @@ from collections import defaultdict
 from flask import Flask, render_template, request, jsonify, session, g
 from config import Config
 from foundry_service import chat
+from telemetry import configure_telemetry, track_chat_interaction, track_chat_error
 
 # ── Logging ──────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -21,6 +22,9 @@ logger = logging.getLogger("app")
 # ── App Factory ──────────────────────────────────────────────────────
 app = Flask(__name__)
 app.config.from_object(Config)
+
+# ── OpenTelemetry + Azure Application Insights ──────────────────────
+configure_telemetry(app, Config.APPLICATIONINSIGHTS_CONNECTION_STRING)
 
 # ── In-memory rate limiter (per-IP, per-minute) ─────────────────────
 _rate_store: dict[str, list[float]] = defaultdict(list)
@@ -123,7 +127,17 @@ def chat_endpoint():
     history: list[dict] = session.get("history", [])
 
     # Call Azure OpenAI
-    reply = chat(user_message, history)
+    t0 = time.time()
+    try:
+        reply = chat(user_message, history)
+    except Exception as exc:
+        track_chat_error(user_message, str(exc), client_ip)
+        logger.exception("Chat call failed")
+        return jsonify({"error": "AI service error. Please try again."}), 502
+    duration = time.time() - t0
+
+    # Track the interaction in Application Insights
+    track_chat_interaction(user_message, reply, duration, client_ip)
 
     # Update session history (keep last 20 exchanges to limit token usage)
     history.append({"role": "user", "content": user_message})
