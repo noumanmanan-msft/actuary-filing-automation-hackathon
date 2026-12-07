@@ -27,5 +27,5 @@ class Config:
     # Application Insights — OpenTelemetry export
     APPLICATIONINSIGHTS_CONNECTION_STRING = os.getenv(
         "APPLICATIONINSIGHTS_CONNECTION_STRING",
-        "InstrumentationKey=ba9df487-21af-4d0d-8086-3a2e16bbb98b",
+        "InstrumentationKey=xxxxxxxx",
     )
