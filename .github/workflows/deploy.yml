@@ -8,12 +8,12 @@ on:
   workflow_dispatch:
 
 env:
-  RESOURCE_GROUP: rg-actuary-filing
+  RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP || 'rg-actuary-filing' }}
+  APP_NAME: ${{ vars.AZURE_APP_NAME || 'actuary-filing' }}
   IMAGE_NAME: actuary-filing-app
   LOCATION: eastus2
 
 permissions:
-  id-token: write        # OIDC login to Azure
   contents: read
 
 jobs:
@@ -33,11 +33,14 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Syntax check
-        run: python -m py_compile app.py config.py foundry_service.py data_tools.py tool_definitions.py
+        run: python -m py_compile app.py config.py foundry_service.py data_tools.py tool_definitions.py telemetry.py security.py gunicorn.conf.py
+
+      - name: Security regression tests
+        run: python -m unittest discover -s tests -v
 
       - name: Health endpoint smoke test
         run: |
-          export FLASK_SECRET_KEY=test
+          export FLASK_SECRET_KEY=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
           export AZURE_OPENAI_ENDPOINT=https://placeholder.openai.azure.com/
           export AZURE_OPENAI_API_KEY=placeholder
           python -c "
@@ -54,6 +57,9 @@ jobs:
   # 2. Provision Infrastructure (ACR, Container Apps Env, etc.)
   # ────────────────────────────────────────────────────────
   infra:
+    permissions:
+      contents: read
+      id-token: write
     needs: test
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -71,25 +77,33 @@ jobs:
 
       - name: Deploy Infrastructure
         id: deploy
+        env:
+          OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          OPENAI_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          TOMORROW_KEY: ${{ secrets.TOMORROW_IO_API_KEY }}
+          FLASK_KEY: ${{ secrets.FLASK_SECRET_KEY }}
         run: |
           RESULT=$(az deployment group create \
-            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --resource-group "$RESOURCE_GROUP" \
             --template-file infra/main.bicep \
             --parameters \
-              appName=actuary-filing \
-              azureOpenAiEndpoint=${{ secrets.AZURE_OPENAI_ENDPOINT }} \
-              azureOpenAiApiKey=${{ secrets.AZURE_OPENAI_API_KEY }} \
-              tomorrowIoApiKey=${{ secrets.TOMORROW_IO_API_KEY }} \
-              flaskSecretKey=${{ secrets.FLASK_SECRET_KEY }} \
+              appName="$APP_NAME" \
+              azureOpenAiEndpoint="$OPENAI_ENDPOINT" \
+              azureOpenAiApiKey="$OPENAI_KEY" \
+              tomorrowIoApiKey="$TOMORROW_KEY" \
+              flaskSecretKey="$FLASK_KEY" \
+            --only-show-errors \
             --query "properties.outputs" -o json)
           ACR_SERVER=$(echo "$RESULT" | jq -r '.acrLoginServer.value')
           echo "acrLoginServer=$ACR_SERVER" >> $GITHUB_OUTPUT
-          echo "Infrastructure deployed. ACR: $ACR_SERVER"
 
   # ────────────────────────────────────────────────────────
   # 3. Build, Push & Deploy Container
   # ────────────────────────────────────────────────────────
   build-and-deploy:
+    permissions:
+      contents: read
+      id-token: write
     needs: infra
     runs-on: ubuntu-latest
     environment: production
@@ -117,23 +131,30 @@ jobs:
           echo "tag=$TAG" >> $GITHUB_OUTPUT
 
       - name: Update Container App
+        env:
+          OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          OPENAI_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          TOMORROW_KEY: ${{ secrets.TOMORROW_IO_API_KEY }}
+          FLASK_KEY: ${{ secrets.FLASK_SECRET_KEY }}
+          CONTAINER_IMAGE: ${{ steps.image.outputs.tag }}
         run: |
           az deployment group create \
-            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --resource-group "$RESOURCE_GROUP" \
             --template-file infra/main.bicep \
             --parameters \
-              appName=actuary-filing \
-              containerImage=${{ steps.image.outputs.tag }} \
-              azureOpenAiEndpoint=${{ secrets.AZURE_OPENAI_ENDPOINT }} \
-              azureOpenAiApiKey=${{ secrets.AZURE_OPENAI_API_KEY }} \
-              tomorrowIoApiKey=${{ secrets.TOMORROW_IO_API_KEY }} \
-              flaskSecretKey=${{ secrets.FLASK_SECRET_KEY }}
+              appName="$APP_NAME" \
+              containerImage="$CONTAINER_IMAGE" \
+              azureOpenAiEndpoint="$OPENAI_ENDPOINT" \
+              azureOpenAiApiKey="$OPENAI_KEY" \
+              tomorrowIoApiKey="$TOMORROW_KEY" \
+              flaskSecretKey="$FLASK_KEY" \
+            --only-show-errors --output none
 
       - name: Get App URL
         id: url
         run: |
           URL=$(az deployment group show \
-            -g ${{ env.RESOURCE_GROUP }} \
+            -g "$RESOURCE_GROUP" \
             -n main \
             --query "properties.outputs.appUrl.value" -o tsv)
           echo "app_url=$URL" >> $GITHUB_OUTPUT

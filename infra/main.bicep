@@ -31,6 +31,7 @@ param azureOpenAiApiVersion string = '2025-04-01-preview'
 param tomorrowIoApiKey string = ''
 
 @secure()
+@minLength(32)
 @description('Flask secret key')
 param flaskSecretKey string = newGuid()
 
@@ -206,5 +207,4 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
 output appUrl string = 'https://${containerApp.properties.configuration.ingress.fqdn}'
 output acrLoginServer string = acr.properties.loginServer
 output logAnalyticsWorkspaceId string = logAnalytics.id
-output appInsightsConnectionString string = appInsights.properties.ConnectionString
 output keyVaultName string = keyVault.name

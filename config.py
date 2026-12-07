@@ -1,4 +1,6 @@
 import os
+import secrets
+
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -8,9 +10,14 @@ class Config:
     """Application configuration loaded from environment variables."""
 
     # Flask
-    SECRET_KEY = os.getenv("FLASK_SECRET_KEY", "dev-secret-key")
     ENV = os.getenv("FLASK_ENV", "production")
-    DEBUG = ENV == "development"
+    DEBUG = ENV == "development" and os.getenv("FLASK_DEBUG") == "1"
+    SECRET_KEY = os.getenv("FLASK_SECRET_KEY") or (
+        secrets.token_urlsafe(32) if ENV == "development" else ""
+    )
+    SESSION_COOKIE_SECURE = ENV != "development"
+    SESSION_COOKIE_HTTPONLY = True
+    SESSION_COOKIE_SAMESITE = "Lax"
 
     # Azure OpenAI settings
     AZURE_OPENAI_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT", "")
@@ -27,5 +34,5 @@ class Config:
     # Application Insights — OpenTelemetry export
     APPLICATIONINSIGHTS_CONNECTION_STRING = os.getenv(
         "APPLICATIONINSIGHTS_CONNECTION_STRING",
-        "InstrumentationKey=xxxxxxxx",
+        "",
     )

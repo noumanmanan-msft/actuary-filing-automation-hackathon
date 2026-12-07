@@ -3,13 +3,16 @@ Actuary Filing Automation – Flask Web Application (Production-Ready)
 """
 
 import logging
+import secrets
 import time
 from collections import defaultdict
 
-from flask import Flask, render_template, request, jsonify, session, g
+from flask import Flask, g, jsonify, render_template, request, session
+
 from config import Config
 from foundry_service import chat
-from telemetry import configure_telemetry, track_chat_interaction, track_chat_error
+from security import RedactingLogFilter
+from telemetry import configure_telemetry, track_chat_error, track_chat_interaction
 
 # ── Logging ──────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -18,10 +21,17 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("app")
+for handler in logging.getLogger().handlers:
+    handler.addFilter(RedactingLogFilter())
 
 # ── App Factory ──────────────────────────────────────────────────────
 app = Flask(__name__)
 app.config.from_object(Config)
+if Config.ENV != "development" and (
+    len(Config.SECRET_KEY) < 32
+    or Config.SECRET_KEY in {"dev-secret-key", "change-me-to-a-random-string"}
+):
+    raise ValueError("Set FLASK_SECRET_KEY to a securely generated secret of at least 32 characters.")
 
 # ── OpenTelemetry + Azure Application Insights ──────────────────────
 configure_telemetry(app, Config.APPLICATIONINSIGHTS_CONNECTION_STRING)
@@ -48,7 +58,15 @@ def add_security_headers(response):
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-    if not Config.DEBUG:
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'nonce-" + g.csp_nonce + "' https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "img-src 'self' https:; connect-src 'self'; "
+        "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    )
+    if Config.ENV != "development":
         response.headers["Strict-Transport-Security"] = (
             "max-age=31536000; includeSubDomains"
         )
@@ -58,6 +76,7 @@ def add_security_headers(response):
 # ── Request timing ───────────────────────────────────────────────────
 @app.before_request
 def start_timer():
+    g.csp_nonce = secrets.token_urlsafe(24)
     g.start_time = time.time()
 
 
@@ -67,7 +86,7 @@ def log_request(response):
     logger.info(
         "%s %s %s %.3fs",
         request.method,
-        request.path,
+        request.url_rule.rule if request.url_rule else "[unmatched route]",
         response.status_code,
         duration,
     )
@@ -99,7 +118,7 @@ def ready():
 def index():
     """Render the main chat interface."""
     session.pop("history", None)
-    return render_template("index.html")
+    return render_template("index.html", csp_nonce=g.csp_nonce)
 
 
 @app.route("/chat", methods=["POST"])
@@ -111,10 +130,12 @@ def chat_endpoint():
     # Rate limiting
     client_ip = request.headers.get("X-Forwarded-For", request.remote_addr)
     if _is_rate_limited(client_ip):
-        logger.warning("Rate limit exceeded for %s", client_ip)
+        logger.warning("Rate limit exceeded")
         return jsonify({"error": "Rate limit exceeded. Please wait a moment."}), 429
 
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict) or not isinstance(data.get("message", ""), str):
+        return jsonify({"error": "Message must be a string."}), 400
     user_message = data.get("message", "").strip()
 
     if not user_message:
@@ -130,14 +151,14 @@ def chat_endpoint():
     t0 = time.time()
     try:
         reply = chat(user_message, history)
-    except Exception as exc:
-        track_chat_error(user_message, str(exc), client_ip)
-        logger.exception("Chat call failed")
+    except Exception as exc:  # noqa: BLE001 - HTTP boundary must sanitize all service failures.
+        track_chat_error(user_message, type(exc).__name__)
+        logger.error("Chat call failed (%s)", type(exc).__name__)
         return jsonify({"error": "AI service error. Please try again."}), 502
     duration = time.time() - t0
 
     # Track the interaction in Application Insights
-    track_chat_interaction(user_message, reply, duration, client_ip)
+    track_chat_interaction(user_message, reply, duration)
 
     # Update session history (keep last 20 exchanges to limit token usage)
     history.append({"role": "user", "content": user_message})
@@ -162,7 +183,7 @@ def not_found(e):
 
 @app.errorhandler(500)
 def internal_error(e):
-    logger.exception("Unhandled server error")
+    logger.error("Unhandled server error")
     return jsonify({"error": "Internal server error"}), 500
 
 
@@ -173,4 +194,4 @@ def too_many_requests(e):
 
 # ── Dev Server ───────────────────────────────────────────────────────
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="127.0.0.1", port=5000, debug=Config.DEBUG)

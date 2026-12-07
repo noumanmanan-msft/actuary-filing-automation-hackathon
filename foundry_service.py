@@ -10,9 +10,11 @@ import json
 import logging
 
 from openai import AzureOpenAI
+
 from config import Config
-from tool_definitions import TOOLS
 from data_tools import TOOL_FUNCTIONS
+from security import redact_text
+from tool_definitions import TOOLS
 
 logger = logging.getLogger(__name__)
 
@@ -153,8 +155,15 @@ def chat(user_message: str, history: list[dict] | None = None) -> str:
     try:
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
         if history:
-            messages.extend(history)
-        messages.append({"role": "user", "content": user_message})
+            messages.extend(
+                {**message, "content": redact_text(
+                    message.get("content", ""), preserve_public_queries=True
+                )}
+                for message in history
+            )
+        messages.append({
+            "role": "user", "content": redact_text(user_message, preserve_public_queries=True)
+        })
 
         client = _get_client()
 
@@ -181,13 +190,13 @@ def chat(user_message: str, history: list[dict] | None = None) -> str:
                 fn_name = tool_call.function.name
                 fn_args = json.loads(tool_call.function.arguments)
 
-                logger.info("Tool call: %s(%s)", fn_name, fn_args)
-
                 fn = TOOL_FUNCTIONS.get(fn_name)
                 if fn:
-                    result = fn(**fn_args)
+                    logger.info("Executing registered data tool")
+                    result = redact_text(fn(**fn_args))
                 else:
-                    result = json.dumps({"error": f"Unknown tool: {fn_name}"})
+                    logger.warning("Model requested an unknown data tool")
+                    result = json.dumps({"error": "Unknown data tool."})
 
                 messages.append({
                     "role": "tool",
@@ -204,8 +213,8 @@ def chat(user_message: str, history: list[dict] | None = None) -> str:
             )
             choice = response.choices[0]
 
-        return choice.message.content or "⚠️ Empty response from the model."
+        return redact_text(choice.message.content or "⚠️ Empty response from the model.")
 
-    except Exception as e:
-        logger.exception("Error in chat()")
-        return f"⚠️ Error communicating with Azure OpenAI: {e}"
+    except Exception as e:  # noqa: BLE001 - Never expose arbitrary SDK/tool exception content.
+        logger.error("Azure OpenAI request failed (%s)", type(e).__name__)
+        raise RuntimeError("AI service request failed.") from None

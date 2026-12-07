@@ -23,6 +23,7 @@ keepalive = 5
 
 # Logging
 accesslog = "-"
+access_log_format = "%(m)s %(s)s %(L)s"
 errorlog = "-"
 loglevel = os.getenv("LOG_LEVEL", "info")
 

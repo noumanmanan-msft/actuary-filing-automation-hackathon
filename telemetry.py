@@ -7,18 +7,18 @@ Also exposes helpers to record custom events for user ↔ AI interactions.
 """
 
 import logging
-from opentelemetry import trace, metrics
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+from azure.monitor.opentelemetry.exporter import (
+    AzureMonitorMetricExporter,
+    AzureMonitorTraceExporter,
+)
+from flask import request
+from opentelemetry import metrics, trace
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.instrumentation.flask import FlaskInstrumentor
-from opentelemetry.instrumentation.requests import RequestsInstrumentor
-from azure.monitor.opentelemetry.exporter import (
-    AzureMonitorTraceExporter,
-    AzureMonitorMetricExporter,
-)
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +31,8 @@ _token_counter = None
 def configure_telemetry(app, connection_string: str) -> None:
     """
     Wire up OpenTelemetry with Azure Monitor exporters and instrument
-    Flask + outbound HTTP requests.
+    safe metadata-only application events. Automatic HTTP instrumentation
+    is deliberately excluded: it captures URLs, exceptions and client details.
     """
     global _tracer, _chat_counter, _token_counter
 
@@ -39,7 +40,7 @@ def configure_telemetry(app, connection_string: str) -> None:
         logger.warning("No Application Insights connection string — telemetry disabled")
         return
 
-    resource = Resource.create({"service.name": "actuary-filing-automation"})
+    resource = Resource({"service.name": "actuary-filing-automation"})
 
     # ── Tracing ──────────────────────────────────────────────────────
     trace_exporter = AzureMonitorTraceExporter(connection_string=connection_string)
@@ -68,9 +69,18 @@ def configure_telemetry(app, connection_string: str) -> None:
         unit="characters",
     )
 
-    # ── Auto-instrumentation ─────────────────────────────────────────
-    FlaskInstrumentor().instrument_app(app)
-    RequestsInstrumentor().instrument()
+    @app.after_request
+    def track_request(response):
+        if _tracer is not None:
+            with _tracer.start_as_current_span(
+                "http.request", record_exception=False, set_status_on_exception=False
+            ) as span:
+                method = request.method if request.method in {
+                    "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"
+                } else "OTHER"
+                span.set_attribute("http.request.method", method)
+                span.set_attribute("http.response.status_code", response.status_code)
+        return response
 
     logger.info("OpenTelemetry + Azure Monitor telemetry configured")
 
@@ -94,10 +104,6 @@ def track_chat_interaction(
         span.set_attribute("chat.user_message_length", len(user_message))
         span.set_attribute("chat.ai_reply_length", len(ai_reply))
         span.set_attribute("chat.duration_s", round(duration_s, 3))
-        span.set_attribute("chat.client_ip", client_ip)
-        # Truncate to keep telemetry payload reasonable
-        span.set_attribute("chat.user_message_preview", user_message[:200])
-        span.set_attribute("chat.ai_reply_preview", ai_reply[:300])
 
     if _chat_counter:
         _chat_counter.add(1, {"interaction.type": "chat"})
@@ -111,10 +117,8 @@ def track_chat_error(user_message: str, error: str, client_ip: str = "") -> None
         return
 
     with _tracer.start_as_current_span("chat.error") as span:
-        span.set_attribute("chat.user_message_preview", user_message[:200])
-        span.set_attribute("chat.error", error[:500])
-        span.set_attribute("chat.client_ip", client_ip)
-        span.set_status(trace.StatusCode.ERROR, error[:200])
+        span.set_attribute("chat.user_message_length", len(user_message))
+        span.set_status(trace.StatusCode.ERROR)
 
     if _chat_counter:
         _chat_counter.add(1, {"interaction.type": "chat_error"})

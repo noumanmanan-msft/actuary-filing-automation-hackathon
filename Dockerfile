@@ -11,7 +11,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
-COPY . .
+COPY app.py config.py foundry_service.py data_tools.py tool_definitions.py telemetry.py security.py gunicorn.conf.py ./
+COPY templates/ ./templates/
 
 # Own the app dir
 RUN chown -R appuser:appuser /app

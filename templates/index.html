@@ -7,7 +7,8 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/marked@18.4.0/lib/marked.umd.js" integrity="sha384-q0Ed2cIgG59L08dbSZaVh5GSCi24H034ZHkNOQP6BLSNbmwkJR1wgtdzhmCWOcQy" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.1/dist/purify.min.js" integrity="sha384-0wW2WsM7JTc/TTsxe+kNSzU+dvZH64ADzDeTAofsegjyZ0zHFqR13c2PNlRYidAV" crossorigin="anonymous"></script>
     <style>
         :root {
             --accent: #6366f1;
@@ -486,10 +487,10 @@
                 <h2>Catastrophe Risk Analyst</h2>
                 <p class="subtitle">Real-time data from NWS, FEMA, NOAA, Tomorrow.io and more</p>
                 <div class="suggestions">
-                    <div class="suggestion-chip" onclick="useSuggestion(this)">Assess current hurricane exposure for Florida homeowners</div>
-                    <div class="suggestion-chip" onclick="useSuggestion(this)">Fire weather conditions in Colorado right now</div>
-                    <div class="suggestion-chip" onclick="useSuggestion(this)">Cat risk report for Texas severe convective storms</div>
-                    <div class="suggestion-chip" onclick="useSuggestion(this)">FEMA disaster trends for California, past 5 years</div>
+                    <div class="suggestion-chip">Assess current hurricane exposure for Florida homeowners</div>
+                    <div class="suggestion-chip">Fire weather conditions in Colorado right now</div>
+                    <div class="suggestion-chip">Cat risk report for Texas severe convective storms</div>
+                    <div class="suggestion-chip">FEMA disaster trends for California, past 5 years</div>
                 </div>
                 <p class="welcome-footer">
                     Also supports <em>any public API</em> — USGS, NASA FIRMS, Census, CDC, Open-Meteo, World Bank & more
@@ -525,7 +526,7 @@
         </div>
     </div>
 
-    <script>
+    <script nonce="{{ csp_nonce }}">
         marked.setOptions({ breaks: true, gfm: true });
 
         const chatLog  = document.getElementById("chat-log");
@@ -545,7 +546,11 @@
             const div = document.createElement("div");
             div.className = `msg ${role}`;
             if (role === "assistant") {
-                div.innerHTML = marked.parse(text);
+                div.innerHTML = DOMPurify.sanitize(marked.parse(text), {
+                    USE_PROFILES: { html: true },
+                    FORBID_TAGS: ["img", "style", "form", "input", "button"],
+                    FORBID_ATTR: ["style", "id", "name"],
+                });
             } else {
                 div.textContent = text;
             }
@@ -564,6 +569,10 @@
             input.focus();
             form.dispatchEvent(new Event("submit"));
         }
+
+        document.querySelectorAll(".suggestion-chip").forEach((el) => {
+            el.addEventListener("click", () => useSuggestion(el));
+        });
 
         form.addEventListener("submit", async (e) => {
             e.preventDefault();

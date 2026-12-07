@@ -19,20 +19,60 @@ Generic:
 import json
 import logging
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 
 from config import Config
+from security import (
+    credential_values,
+    redact_data,
+    redact_text,
+    sanitize_url,
+    url_credentials,
+)
 
 logger = logging.getLogger(__name__)
 
 _SESSION = requests.Session()
 _SESSION.headers.update({
-    "User-Agent": "ActuaryFilingAutomation/1.0 (nouman.manan@microsoft.com)",
+    "User-Agent": "ActuaryFilingAutomation/1.0",
     "Accept": "application/geo+json, application/json",
 })
 _TIMEOUT = 15  # seconds
+
+
+def _request(method: str, url: str, **kwargs) -> requests.Response:
+    original_host = urlparse(url).hostname
+    for _ in range(4):
+        parsed = urlparse(url)
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname not in _ALLOWED_DOMAINS
+            or parsed.hostname != original_host
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port not in (None, 443)
+        ):
+            raise ValueError("Only same-origin HTTPS URLs on approved API hosts are permitted.")
+        response = _SESSION.request(
+            method, url, timeout=_TIMEOUT, allow_redirects=False, **kwargs
+        )
+        if not (300 <= response.status_code < 400):
+            response.raise_for_status()
+            return response
+        if method != "GET" or not response.headers.get("Location"):
+            response.close()
+            raise requests.HTTPError("Unsupported API redirect.")
+        url = urljoin(response.url, response.headers["Location"])
+        response.close()
+        kwargs.pop("params", None)
+    raise requests.TooManyRedirects("API redirect limit exceeded.")
+
+
+def _request_error(source: str, error: Exception) -> str:
+    logger.error("%s request failed (%s)", source, type(error).__name__)
+    return json.dumps({"error": f"Unable to retrieve {source} data. Please try again later."})
 
 
 # ── NWS / NOAA Active Alerts ────────────────────────────────────────────────
@@ -67,12 +107,11 @@ def get_nws_active_alerts(
         params["severity"] = severity
 
     try:
-        resp = _SESSION.get(url, params=params, timeout=_TIMEOUT)
+        resp = _request("GET", url, params=params)
         resp.raise_for_status()
         data = resp.json()
     except Exception as e:
-        logger.error("NWS alerts request failed: %s", e)
-        return json.dumps({"error": f"Failed to fetch NWS alerts: {e}"})
+        return _request_error("NWS alerts", e)
 
     features = data.get("features", [])
     alerts = []
@@ -112,17 +151,16 @@ def get_nws_forecast(latitude: float, longitude: float) -> str:
     try:
         # Step 1: resolve lat/lon → forecast office grid
         point_url = f"https://api.weather.gov/points/{latitude},{longitude}"
-        point_resp = _SESSION.get(point_url, timeout=_TIMEOUT)
+        point_resp = _request("GET", point_url)
         point_resp.raise_for_status()
         forecast_url = point_resp.json()["properties"]["forecast"]
 
         # Step 2: fetch the forecast
-        fc_resp = _SESSION.get(forecast_url, timeout=_TIMEOUT)
+        fc_resp = _request("GET", forecast_url)
         fc_resp.raise_for_status()
         periods = fc_resp.json()["properties"]["periods"]
     except Exception as e:
-        logger.error("NWS forecast request failed: %s", e)
-        return json.dumps({"error": f"Failed to fetch NWS forecast: {e}"})
+        return _request_error("NWS forecast", e)
 
     forecast = []
     for p in periods[:14]:  # up to 7 days (day + night)
@@ -179,12 +217,11 @@ def get_fema_disaster_declarations(
         params["$filter"] = " and ".join(filters)
 
     try:
-        resp = _SESSION.get(url, params=params, timeout=_TIMEOUT)
+        resp = _request("GET", url, params=params)
         resp.raise_for_status()
         data = resp.json()
     except Exception as e:
-        logger.error("FEMA declarations request failed: %s", e)
-        return json.dumps({"error": f"Failed to fetch FEMA data: {e}"})
+        return _request_error("FEMA declarations", e)
 
     records = data.get("DisasterDeclarationsSummaries", [])
     declarations = []
@@ -245,12 +282,11 @@ def get_fema_public_assistance(
         params["$filter"] = " and ".join(filters)
 
     try:
-        resp = _SESSION.get(url, params=params, timeout=_TIMEOUT)
+        resp = _request("GET", url, params=params)
         resp.raise_for_status()
         data = resp.json()
     except Exception as e:
-        logger.error("FEMA PA request failed: %s", e)
-        return json.dumps({"error": f"Failed to fetch FEMA PA data: {e}"})
+        return _request_error("FEMA public assistance", e)
 
     records = data.get("PublicAssistanceFundedProjectsSummaries", [])
     summaries = []
@@ -305,12 +341,11 @@ def get_noaa_storm_events(
         if event_type:
             params["event"] = event_type
 
-        resp = _SESSION.get(alert_url, params=params, timeout=_TIMEOUT)
+        resp = _request("GET", alert_url, params=params)
         resp.raise_for_status()
         data = resp.json()
     except Exception as e:
-        logger.error("NOAA storm events request failed: %s", e)
-        return json.dumps({"error": f"Failed to fetch NOAA storm events: {e}"})
+        return _request_error("NOAA storm events", e)
 
     features = data.get("features", [])
     events = []
@@ -358,6 +393,7 @@ def get_tomorrow_io_weather(
     """
     api_key = Config.TOMORROW_IO_API_KEY
     if not api_key:
+        logger.warning("Tomorrow.io API key not configured")
         return json.dumps({"error": "TOMORROW_IO_API_KEY not configured."})
 
     default_fields = [
@@ -379,12 +415,11 @@ def get_tomorrow_io_weather(
     headers = {"Accept": "application/json"}
 
     try:
-        resp = _SESSION.get(url, params=params, headers=headers, timeout=_TIMEOUT)
+        resp = _request("GET", url, params=params, headers=headers)
         resp.raise_for_status()
         data = resp.json()
     except Exception as e:
-        logger.error("Tomorrow.io request failed: %s", e)
-        return json.dumps({"error": f"Failed to fetch Tomorrow.io data: {e}"})
+        return _request_error("Tomorrow.io", e)
 
     # Extract timelines
     timelines = data.get("timelines", {})
@@ -404,7 +439,7 @@ def get_tomorrow_io_weather(
         if timeline:
             result[key] = timeline[:24]  # max 24 intervals
 
-    return json.dumps(result)
+    return json.dumps(redact_data(result))
 
 
 # ── Generic API Fetch ────────────────────────────────────────────────────────
@@ -452,15 +487,6 @@ def fetch_api(
     params : dict, opt     – URL query parameters.
     body : dict, opt       – JSON body (for POST).
     """
-    # Security: validate domain against allow-list
-    parsed = urlparse(url)
-    domain = parsed.hostname or ""
-    if domain not in _ALLOWED_DOMAINS:
-        return json.dumps({
-            "error": f"Domain '{domain}' is not in the allowed list. "
-            f"Allowed: {sorted(_ALLOWED_DOMAINS)}"
-        })
-
     req_headers = {
         "User-Agent": "ActuaryFilingAutomation/1.0",
         "Accept": "application/json",
@@ -469,15 +495,14 @@ def fetch_api(
         req_headers.update(headers)
 
     try:
-        if method.upper() == "POST":
-            resp = _SESSION.post(
-                url, headers=req_headers, params=params,
-                json=body, timeout=_TIMEOUT,
-            )
-        else:
-            resp = _SESSION.get(
-                url, headers=req_headers, params=params, timeout=_TIMEOUT,
-            )
+        if method.upper() not in {"GET", "POST"}:
+            raise ValueError("Only GET and POST are supported.")
+        if any(name.lower() in {"host", "cookie", "proxy-authorization"} for name in req_headers):
+            raise ValueError("Unsafe HTTP header.")
+        resp = _request(
+            method.upper(), url, headers=req_headers, params=params,
+            **({"json": body} if method.upper() == "POST" else {}),
+        )
         resp.raise_for_status()
 
         # Try JSON, fall back to truncated text
@@ -487,17 +512,21 @@ def fetch_api(
             data = resp.text[:5000]
 
     except Exception as e:
-        logger.error("fetch_api request failed: %s", e)
-        return json.dumps({"error": f"API request failed: {e}"})
+        return _request_error("public API", e)
 
     # Truncate large responses
-    result_str = json.dumps({
-        "source": url,
+    result = {
+        "source": redact_text(sanitize_url(url)),
         "retrieved_at": datetime.now(timezone.utc).isoformat(),
-        "data": data,
-    })
+        "data": redact_data(
+            data, credential_values([headers, params, body]) + url_credentials(url)
+        ),
+    }
+    result_str = json.dumps(result)
     if len(result_str) > 50_000:
-        result_str = result_str[:50_000] + '..."truncated"}'
+        result["data"] = json.dumps(result["data"], ensure_ascii=False)[:5000]
+        result["truncated"] = True
+        result_str = json.dumps(result)
 
     return result_str
 
